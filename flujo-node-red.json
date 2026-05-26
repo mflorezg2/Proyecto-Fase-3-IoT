@@ -1,0 +1,213 @@
+[
+  {
+    "id": "tab_poc",
+    "type": "tab",
+    "label": "PoC PuertoRaizal",
+    "disabled": false,
+    "info": "Prueba de concepto - Sistema IoT de trazabilidad vehicular\nSimula sTags LoRa -> MQTT -> geocercas -> mapa en vivo"
+  },
+  {
+    "id": "inject_tick",
+    "type": "inject",
+    "z": "tab_poc",
+    "name": "Tick cada 3s",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "3",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "1",
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 130,
+    "y": 120,
+    "wires": [
+      [
+        "fn_sim"
+      ]
+    ]
+  },
+  {
+    "id": "fn_sim",
+    "type": "function",
+    "z": "tab_poc",
+    "name": "Simular sTags",
+    "func": "// PuertoRaizal: pool de vehiculos con maquina de estados.\n// IDLE -> ARRIVING -> PARKED -> LEAVING -> IDLE\n// Mantiene el flujo MQTT por trama: deviceEUI + lat/lon + timestamp.\n\nconst SLOTS_PER_ZONE = 8;\nconst POOL_SIZE = 30;\nconst PARK_MIN_MS = 20000;\nconst PARK_MAX_MS = 60000;\nconst TRANSIT_TICKS = 3;        // ticks que dura entrar o salir\nconst ENTER_CHANCE = 0.35;      // prob por tick de que un IDLE intente entrar\nconst ANOMALY_CHANCE = 0.02;    // prob por tick de que un PARKED inicie una anomalia\nconst ANOMALY_DURATION_TICKS = 4;  // cuantos ticks dura la anomalia visible (~12 s)\n// Medio largo de la plaza en grados (debe coincidir con fn_plazas)\nconst HALF_PLAZA_LAT = 0.000181;\nconst HALF_PLAZA_LON = 0.000114;\n\nconst zones = [\n  { name: 'Zona A', color: '#D85A30', bbox: [10.3000,-75.4950,10.3036,-75.4904] },\n  { name: 'Zona B', color: '#1D9E75', bbox: [10.2959,-75.4950,10.2995,-75.4914] },\n  { name: 'Zona C', color: '#534AB7', bbox: [10.2936,-75.4950,10.2954,-75.4886] }\n];\n\nfunction buildSlots(z) {\n  const [laMi, loMi, laMa, loMa] = z.bbox;\n  const padLa = (laMa - laMi) * 0.2;\n  const padLo = (loMa - loMi) * 0.2;\n  const rows = 2, cols = 4;\n  const slots = [];\n  for (let r = 0; r < rows; r++) {\n    for (let c = 0; c < cols; c++) {\n      slots.push({\n        lat: laMi + padLa + ((laMa - laMi - 2*padLa) * r) / (rows - 1),\n        lon: loMi + padLo + ((loMa - loMi - 2*padLo) * c) / (cols - 1),\n        occupiedBy: null\n      });\n    }\n  }\n  return slots;\n}\n\nlet state = context.get('state');\nif (!state) {\n  const zS = zones.map(z => ({\n    name: z.name, color: z.color, bbox: z.bbox,\n    slots: buildSlots(z),\n    // Puerta unica de entrada/salida: borde oeste de cada zona (dentro de la bbox).\n    entry: [z.bbox[0] + (z.bbox[2] - z.bbox[0]) * 0.05, z.bbox[1]]\n  }));\n  const pool = [];\n  for (let i = 0; i < POOL_SIZE; i++) {\n    const eui = '70B3D57ED004' + (i + 1).toString(16).toUpperCase().padStart(4, '0');\n    pool.push({\n      eui, status: 'IDLE', zone: null, slot: null,\n      lat: 0, lon: 0, ticksLeft: 0,\n      from: null, to: null, parkUntil: 0,\n      anomalyTicks: 0, anomalyOffset: [0, 0]\n    });\n  }\n  state = { zones: zS, pool };\n  context.set('state', state);\n}\n\nconst now = Date.now();\nconst tramas = [];\nconst deletes = [];\nconst events = [];\n\nstate.pool.forEach(v => {\n  // --- IDLE: intenta entrar si hay plaza libre\n  if (v.status === 'IDLE') {\n    if (Math.random() < ENTER_CHANCE) {\n      const order = state.zones.map((_, i) => i).sort(() => Math.random() - 0.5);\n      for (const zi of order) {\n        const z = state.zones[zi];\n        const si = z.slots.findIndex(s => s.occupiedBy === null);\n        if (si >= 0) {\n          z.slots[si].occupiedBy = v.eui;\n          v.zone = zi; v.slot = si; v.status = 'ARRIVING';\n          v.from = [z.entry[0], z.entry[1]];\n          v.to = [z.slots[si].lat, z.slots[si].lon];\n          v.ticksLeft = TRANSIT_TICKS;\n          v.lat = v.from[0]; v.lon = v.from[1];\n          break;\n        }\n      }\n    }\n    if (v.status === 'IDLE') return; // sin cobertura, no publica\n  }\n\n  // --- ARRIVING / LEAVING: interpolacion lineal\n  if (v.status === 'ARRIVING' || v.status === 'LEAVING') {\n    const p = (TRANSIT_TICKS - v.ticksLeft + 1) / TRANSIT_TICKS;\n    v.lat = v.from[0] + (v.to[0] - v.from[0]) * p;\n    v.lon = v.from[1] + (v.to[1] - v.from[1]) * p;\n    v.ticksLeft--;\n    if (v.ticksLeft <= 0) {\n      if (v.status === 'ARRIVING') {\n        v.status = 'PARKED';\n        v.lat = v.to[0]; v.lon = v.to[1];\n        v.parkUntil = now + PARK_MIN_MS + Math.random() * (PARK_MAX_MS - PARK_MIN_MS);\n        const sName = state.zones[v.zone].name.replace('Zona ', '') + '-' + (v.slot + 1);\n        events.push({ payload: 'Plaza ' + sName + ' OCUPADA por vehiculo ' + v.eui });\n      } else {\n        // LEAVING terminado: emite evento, libera plaza, marca para borrar del mapa\n        const sName = state.zones[v.zone].name.replace('Zona ', '') + '-' + (v.slot + 1);\n        events.push({ payload: 'Plaza ' + sName + ' LIBRE (salio vehiculo ' + v.eui + ')' });\n        state.zones[v.zone].slots[v.slot].occupiedBy = null;\n        deletes.push({ payload: { name: v.eui.slice(-4), layer: 'Vehiculos', deleted: true } });\n        v.status = 'IDLE'; v.zone = null; v.slot = null;\n        return; // no publica este tick\n      }\n    }\n  } else if (v.status === 'PARKED') {\n    const slot = state.zones[v.zone].slots[v.slot];\n    // jitter GNSS ~1m siempre\n    const jLa = (Math.random() - 0.5) * 0.00002;\n    const jLo = (Math.random() - 0.5) * 0.00002;\n    // Anomalia persistente: si esta activa, mantener offset; si no, posiblemente iniciarla\n    if (v.anomalyTicks > 0) {\n      v.anomalyTicks--;\n    } else if (Math.random() < ANOMALY_CHANCE) {\n      v.anomalyOffset = [\n        (Math.random() - 0.5) * 0.0008,\n        (Math.random() - 0.5) * 0.0008\n      ];\n      v.anomalyTicks = ANOMALY_DURATION_TICKS;\n    } else {\n      v.anomalyOffset = [0, 0];\n    }\n    v.lat = slot.lat + v.anomalyOffset[0] + jLa;\n    v.lon = slot.lon + v.anomalyOffset[1] + jLo;\n    if (now >= v.parkUntil) {\n      const z = state.zones[v.zone];\n      v.status = 'LEAVING';\n      v.from = [slot.lat, slot.lon];\n      v.to = [z.entry[0], z.entry[1]];\n      v.ticksLeft = TRANSIT_TICKS;\n      v.anomalyTicks = 0;\n      v.anomalyOffset = [0, 0];\n    }\n  }\n\n  const z = state.zones[v.zone];\n  const slotRef = z.slots[v.slot];\n  tramas.push({\n    topic: 'puertoraizal/tags/' + v.eui,\n    payload: {\n      deviceEUI: v.eui,\n      lat: +v.lat.toFixed(6),\n      lon: +v.lon.toFixed(6),\n      timestamp: now,\n      zoneName: z.name,\n      zoneColor: z.color,\n      bbox: z.bbox,\n      plazaBbox: [\n        slotRef.lat - HALF_PLAZA_LAT, slotRef.lon - HALF_PLAZA_LON,\n        slotRef.lat + HALF_PLAZA_LAT, slotRef.lon + HALF_PLAZA_LON\n      ],\n      slotName: z.name.replace('Zona ', '') + '-' + (v.slot + 1),\n      status: v.status\n    }\n  });\n});\n\ncontext.set('state', state);\nreturn [tramas, deletes, events];\n",
+    "outputs": 3,
+    "x": 320,
+    "y": 120,
+    "wires": [
+      [
+        "mqtt_out",
+        "fn_geo"
+      ],
+      [
+        "worldmap"
+      ],
+      [
+        "dbg_plaza"
+      ]
+    ]
+  },
+  {
+    "id": "mqtt_out",
+    "type": "mqtt out",
+    "z": "tab_poc",
+    "name": "Publicar MQTT QoS1",
+    "topic": "",
+    "qos": "1",
+    "retain": "false",
+    "broker": "broker_local",
+    "x": 560,
+    "y": 80,
+    "wires": []
+  },
+  {
+    "id": "fn_geo",
+    "type": "function",
+    "z": "tab_poc",
+    "name": "Motor de geocercas",
+    "func": "// Geocerca a nivel PLAZA (RF2): rojo + alerta si el vehiculo NO esta dentro de su\n// plaza asignada, sin importar el estado. Aplica tambien en ARRIVING / LEAVING.\nconst p = msg.payload;\n\nlet dentro = true;\nif (Array.isArray(p.plazaBbox)) {\n  const [laMi, loMi, laMa, loMa] = p.plazaBbox;\n  dentro = p.lat >= laMi && p.lat <= laMa && p.lon >= loMi && p.lon <= loMa;\n}\n\nconst marker = {\n  name: p.deviceEUI.slice(-4),\n  lat: p.lat,\n  lon: p.lon,\n  layer: 'Vehiculos',\n  icon: 'car',\n  iconColor: dentro ? p.zoneColor : '#E24B4A',\n  popup: 'EUI: ' + p.deviceEUI + '<br>Zona: ' + p.zoneName + '<br>Plaza: ' + (p.slotName || '?') + '<br>Estado: ' + p.status + ' / ' + (dentro ? 'OK' : 'FUERA DE PLAZA')\n};\n\nlet out2 = null;\nif (!dentro) {\n  out2 = { payload: 'ALERTA: ' + p.deviceEUI + ' fuera de plaza ' + p.slotName + ' (estado: ' + p.status + ', ' + p.zoneName + ')' };\n}\nreturn [{ payload: marker }, out2];\n",
+    "outputs": 2,
+    "x": 560,
+    "y": 180,
+    "wires": [
+      [
+        "worldmap"
+      ],
+      [
+        "dbg_alert"
+      ]
+    ]
+  },
+  {
+    "id": "inject_zonas",
+    "type": "inject",
+    "z": "tab_poc",
+    "name": "Dibujar zonas (al iniciar)",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "60",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "0.5",
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 150,
+    "y": 260,
+    "wires": [
+      [
+        "fn_zonas",
+        "fn_plazas"
+      ]
+    ]
+  },
+  {
+    "id": "fn_zonas",
+    "type": "function",
+    "z": "tab_poc",
+    "name": "Dibujar zonas",
+    "func": "// Polígonos de las tres zonas del patio (PuertoRaizal).\n// bbox: [latMin, lonMin, latMax, lonMax] — debe coincidir con fn_sim.\nconst zones = [\n  { name: 'Zona A', color: '#D85A30', bbox: [10.3000,-75.4950,10.3036,-75.4904] },\n  { name: 'Zona B', color: '#1D9E75', bbox: [10.2959,-75.4950,10.2995,-75.4914] },\n  { name: 'Zona C', color: '#534AB7', bbox: [10.2936,-75.4950,10.2954,-75.4886] }\n];\n\nconst msgs = zones.map(z => {\n  const [latMin, lonMin, latMax, lonMax] = z.bbox;\n  const area = [\n    [latMin, lonMin],\n    [latMin, lonMax],\n    [latMax, lonMax],\n    [latMax, lonMin]\n  ];\n  return {\n    payload: {\n      name: z.name,\n      layer: 'Zonas',\n      area: area,\n      color: z.color,\n      fillColor: z.color,\n      opacity: 1,\n      fillOpacity: 0.18,\n      weight: 2,\n      clickable: true,\n      popup: 'Parqueadero ' + z.name\n    }\n  };\n});\nreturn [msgs];\n",
+    "outputs": 1,
+    "x": 360,
+    "y": 260,
+    "wires": [
+      [
+        "worldmap"
+      ]
+    ]
+  },
+  {
+    "id": "fn_plazas",
+    "type": "function",
+    "z": "tab_poc",
+    "name": "Dibujar plazas",
+    "func": "// Dibuja las 24 plazas (8 por zona) como rectangulos pequenos.\n// Mismas formulas que fn_sim.buildSlots: cualquier cambio aqui debe replicarse alla.\n\nconst zones = [\n  { name: 'Zona A', color: '#D85A30', bbox: [10.3000,-75.4950,10.3036,-75.4904] },\n  { name: 'Zona B', color: '#1D9E75', bbox: [10.2959,-75.4950,10.2995,-75.4914] },\n  { name: 'Zona C', color: '#534AB7', bbox: [10.2936,-75.4950,10.2954,-75.4886] }\n];\n\n// Medio largo de la plaza en grados: ~20m lat x ~12.5m lon a lat 10.3\nconst HALF_LAT = 0.000181;\nconst HALF_LON = 0.000114;\n\nconst msgs = [];\nzones.forEach((z, zi) => {\n  const [laMi, loMi, laMa, loMa] = z.bbox;\n  const padLa = (laMa - laMi) * 0.2;\n  const padLo = (loMa - loMi) * 0.2;\n  const rows = 2, cols = 4;\n  for (let r = 0; r < rows; r++) {\n    for (let c = 0; c < cols; c++) {\n      const lat = laMi + padLa + ((laMa - laMi - 2*padLa) * r) / (rows - 1);\n      const lon = loMi + padLo + ((loMa - loMi - 2*padLo) * c) / (cols - 1);\n      const area = [\n        [lat - HALF_LAT, lon - HALF_LON],\n        [lat - HALF_LAT, lon + HALF_LON],\n        [lat + HALF_LAT, lon + HALF_LON],\n        [lat + HALF_LAT, lon - HALF_LON]\n      ];\n      const idx = r * cols + c + 1;\n      const slotName = z.name.replace('Zona ', '') + '-' + idx;\n      msgs.push({\n        payload: {\n          name: 'Plaza ' + slotName,\n          layer: 'Plazas',\n          area: area,\n          color: z.color,\n          fillColor: '#FFFFFF',\n          opacity: 0.9,\n          fillOpacity: 0.35,\n          weight: 1.5,\n          clickable: true,\n          popup: 'Plaza ' + slotName + ' (' + z.name + ')'\n        }\n      });\n    }\n  }\n});\n\nreturn [msgs];\n",
+    "outputs": 1,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 360,
+    "y": 320,
+    "wires": [
+      [
+        "worldmap"
+      ]
+    ]
+  },
+  {
+    "id": "worldmap",
+    "type": "worldmap",
+    "z": "tab_poc",
+    "name": "Mapa en vivo",
+    "lat": "10.298",
+    "lon": "-75.492",
+    "zoom": "16",
+    "layer": "Esri",
+    "cluster": "",
+    "maxage": "",
+    "usermenu": "show",
+    "layers": "show",
+    "panit": "false",
+    "panlock": "false",
+    "zoomlock": "false",
+    "hiderightclick": "false",
+    "coords": "deg",
+    "showgrid": "false",
+    "showruler": "false",
+    "maplist": "Esri,EsriC,EsriS,EsriDG,OSM,OSMG,OSMH,NatGeo,UKOS",
+    "mapname": "",
+    "mapurl": "",
+    "mapopt": "",
+    "mapwms": false,
+    "x": 790,
+    "y": 160,
+    "wires": []
+  },
+  {
+    "id": "dbg_alert",
+    "type": "debug",
+    "z": "tab_poc",
+    "name": "Alertas",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "complete": "payload",
+    "x": 780,
+    "y": 220,
+    "wires": []
+  },
+  {
+    "id": "dbg_plaza",
+    "type": "debug",
+    "z": "tab_poc",
+    "name": "Eventos plazas",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "complete": "payload",
+    "x": 560,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "broker_local",
+    "type": "mqtt-broker",
+    "name": "Mosquitto local",
+    "broker": "mosquitto",
+    "port": "1883",
+    "clientid": "",
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true
+  }
+]

@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Claude / IDE
+.claude/
+
+# Node-RED runtime state (regenerado al arrancar el contenedor).
+# La fuente del flujo se conserva en flujo-node-red.json en la raiz.
+node-red-data/
+
+# Datos y logs de Mosquitto (si se generan)
+mosquitto/data/
+mosquitto/log/
